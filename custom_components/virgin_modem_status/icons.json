@@ -1,0 +1,20 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "docsis_problem": {
+        "default": "mdi:check-network-outline",
+        "state": {
+          "on": "mdi:alert-circle-outline"
+        }
+      }
+    },
+    "sensor": {
+      "last_event": {
+        "default": "mdi:text-box-outline"
+      },
+      "last_event_time": {
+        "default": "mdi:clock-outline"
+      }
+    }
+  }
+}

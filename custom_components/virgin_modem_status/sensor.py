@@ -1,108 +1,78 @@
-"""Virgin Modem Status – Home Assistant custom integration."""
-# custom_components/virgin_modem_status/sensor.py
+"""Sensors for Virgin Modem Status."""
+
 from __future__ import annotations
-from typing import Any, Dict, List, Optional
 
-from homeassistant.components.sensor import SensorEntity
-from homeassistant.config_entries import ConfigEntry
+from datetime import datetime
+from typing import Any
+
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN, EVENT_MSG_OIDS, EVENT_TIME_OIDS
-from .coordinator import VirginCoordinator
+from .const import RECENT_EVENTS_ATTR_LIMIT
+from .coordinator import VirginConfigEntry, VirginCoordinator
 from .entity import VirginEntity
 
-
-def _latest_present(raw: Dict[str, Any], oids: List[str]) -> Optional[str]:
-    """Return the last non-empty value among the given OIDs from a raw dict."""
-    vals = [raw.get(oid) for oid in oids if raw.get(oid)]
-    return vals[-1] if vals else None
-
-
-def _get_raw_snapshot(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Coordinator now nests OIDs under 'raw'. Fall back to top-level if needed."""
-    if not isinstance(data, dict):
-        return {}
-    raw = data.get("raw")
-    return raw if isinstance(raw, dict) else data
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback
+    entry: VirginConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    coord: VirginCoordinator = hass.data[DOMAIN][entry.entry_id]
+    """Set up sensors."""
+    coordinator = entry.runtime_data
     async_add_entities(
         [
-            VirginLastEventSensor(coord, entry),
-            VirginLastEventTimeSensor(coord, entry),
-        ],
-        True,
+            VirginLastEventSensor(coordinator),
+            VirginLastEventTimeSensor(coordinator),
+        ]
     )
 
 
 class VirginLastEventSensor(VirginEntity, SensorEntity):
-    """Shows the latest DOCSIS event message."""
-    _attr_name = "Last DOCSIS Event"
-    _attr_icon = "mdi:information"
+    """The latest DOCSIS event message."""
 
-    def __init__(self, coordinator: VirginCoordinator, entry: ConfigEntry) -> None:
-        super().__init__(coordinator, entry)
-        self._attr_unique_id = f"{entry.entry_id}_last_event"
+    _attr_translation_key = "last_event"
+    # The event list changes often and is large; keep it out of the recorder.
+    _unrecorded_attributes = frozenset({"recent_events"})
 
-    @property
-    def native_value(self) -> Optional[str]:
-        d = self.coordinator.data or {}
-        # Preferred value computed by coordinator (if present)
-        msg = d.get("last_event_message")
-        if msg:
-            return str(msg)
-        # Fallback: read from raw OID map
-        raw = _get_raw_snapshot(d)
-        return _latest_present(raw, EVENT_MSG_OIDS)
+    def __init__(self, coordinator: VirginCoordinator) -> None:
+        """Initialise the sensor."""
+        super().__init__(coordinator, "last_event")
 
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
-        d = self.coordinator.data or {}
-        raw = _get_raw_snapshot(d)
+    def native_value(self) -> str | None:
+        """Return the latest event message."""
+        latest = self.coordinator.data.latest
+        return latest.message if latest else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return details of the latest event and the recent log."""
+        latest = self.coordinator.data.latest
+        recent = self.coordinator.data.events[-RECENT_EVENTS_ATTR_LIMIT:]
         return {
-            "status": d.get("status"),
-            "priority": d.get("last_event_priority"),
-            "index": d.get("last_event_index"),
-            "messages": {oid: raw.get(oid) for oid in EVENT_MSG_OIDS if raw.get(oid)},
-            "times": {oid: raw.get(oid) for oid in EVENT_TIME_OIDS if raw.get(oid)},
+            "priority": latest.priority if latest else None,
+            "level": latest.level if latest else None,
+            "problem": latest.is_problem if latest else False,
+            "recent_events": [event.as_dict() for event in reversed(recent)],
         }
 
 
 class VirginLastEventTimeSensor(VirginEntity, SensorEntity):
-    """Shows the timestamp of the latest DOCSIS event."""
-    _attr_name = "Last DOCSIS Event Time"
-    _attr_icon = "mdi:clock-outline"
+    """When the latest DOCSIS event happened."""
 
-    def __init__(self, coordinator: VirginCoordinator, entry: ConfigEntry) -> None:
-        super().__init__(coordinator, entry)
-        self._attr_unique_id = f"{entry.entry_id}_last_event_time"
+    _attr_translation_key = "last_event_time"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
 
-    @property
-    def native_value(self) -> Optional[str]:
-        d = self.coordinator.data or {}
-        # Preferred value computed by coordinator (if present)
-        t = d.get("last_event_time")
-        if t:
-            return str(t)
-        # Fallback: read from raw OID map
-        raw = _get_raw_snapshot(d)
-        return _latest_present(raw, EVENT_TIME_OIDS)
+    def __init__(self, coordinator: VirginCoordinator) -> None:
+        """Initialise the sensor."""
+        super().__init__(coordinator, "last_event_time")
 
     @property
-    def extra_state_attributes(self) -> Dict[str, Any]:
-        d = self.coordinator.data or {}
-        raw = _get_raw_snapshot(d)
-        return {
-            "status": d.get("status"),
-            "priority": d.get("last_event_priority"),
-            "index": d.get("last_event_index"),
-            "messages": {oid: raw.get(oid) for oid in EVENT_MSG_OIDS if raw.get(oid)},
-            "times": {oid: raw.get(oid) for oid in EVENT_TIME_OIDS if raw.get(oid)},
-        }
+    def native_value(self) -> datetime | None:
+        """Return the time of the latest event."""
+        latest = self.coordinator.data.latest
+        return latest.time if latest else None

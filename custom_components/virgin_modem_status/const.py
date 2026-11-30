@@ -1,56 +1,49 @@
-"""Virgin Modem Status – Home Assistant custom integration."""
-# custom_components/virgin_modem_status/const.py
+"""Constants for the Virgin Modem Status integration."""
 
-DOMAIN = "virgin_modem_status"
+from __future__ import annotations
 
-# --- Modem access defaults ---
-DEFAULT_HOST = "192.168.100.1"
-DEFAULT_COMMUNITY = "public"   # for SNMP v2c (only used if you use SNMP)
-DEFAULT_PORT = 161
-DEFAULT_SCAN_INTERVAL = 90  # seconds
+from typing import Final
 
-# Optional HTTP endpoint (keep if you also parse the status page elsewhere)
-ROUTER_STATUS_PATH = "/getRouterStatus"
+DOMAIN: Final = "virgin_modem_status"
 
-# --- DOCSIS Event Table (standard MIB, 20 rows assumed) ---
-# Time and Message columns you already had:
-EVENT_TIME_OIDS = [f"1.3.6.1.2.1.69.1.5.8.1.2.{i}" for i in range(1, 21)]  # eventDateTime
-EVENT_MSG_OIDS  = [f"1.3.6.1.2.1.69.1.5.8.1.7.{i}" for i in range(1, 21)]  # eventText
+DEFAULT_HOST: Final = "192.168.100.1"
+DEFAULT_SCAN_INTERVAL: Final = 90  # seconds
+MIN_SCAN_INTERVAL: Final = 30  # seconds
 
-# Some modems also expose a PRIORITY/SEVERITY column (OID varies by model/firmware).
-# This list is best-effort; keep it empty if your device doesn’t provide it and
-# we’ll fall back to priority inference rules below.
-EVENT_PRI_OIDS: list[str] = [
-    # Example (commented): replace with your modem’s OIDs if you find them via snmpwalk.
-    # f"1.3.6.1.2.1.69.1.5.8.1.3.{i}" for i in range(1, 21)  # eventPriority (if present)
-]
+ROUTER_STATUS_PATH: Final = "/getRouterStatus"
 
-# Keywords that clearly indicate trouble (used for binary "problem" and priority inference)
-TROUBLE_KEYWORDS = [
+# DOCSIS event table (docsDevEventTable, RFC 4639): column prefixes, row index appended.
+OID_EVENT_TIME: Final = "1.3.6.1.2.1.69.1.5.8.1.2."  # docsDevEvLastTime
+OID_EVENT_LEVEL: Final = "1.3.6.1.2.1.69.1.5.8.1.5."  # docsDevEvLevel
+OID_EVENT_TEXT: Final = "1.3.6.1.2.1.69.1.5.8.1.7."  # docsDevEvText
+
+# docsDevEvLevel values. Lower numbers are more severe.
+DOCSIS_LEVELS: Final[dict[int, str]] = {
+    1: "emergency",
+    2: "alert",
+    3: "critical",
+    4: "error",
+    5: "warning",
+    6: "notice",
+    7: "information",
+    8: "debug",
+}
+
+# Event text fragments that indicate loss of (or degraded) service.
+# Matched case-insensitively with hyphens treated as spaces ("T3 time-out" == "T3 time out").
+TROUBLE_KEYWORDS: Final = (
     "partial service",
     "loss of sync",
     "no ranging response",
     "retries exhausted",
-    "t3 time-out",
-    "t4 time-out",
+    "t3 time out",
+    "t4 time out",
     "sync timing",
-]
+    "lost mdd timeout",
+)
 
-# Priority inference rules (used when PRIORITY OID isn’t available)
-# Order matters: first match wins.
-PRIORITY_RULES = [
-    ("t4 time-out",          "critical"),
-    ("loss of sync",         "critical"),
-    ("sync timing",          "critical"),
-    ("no ranging response",  "critical"),
-    ("retries exhausted",    "critical"),
-    ("t3 time-out",          "warning"),
-    ("partial service",      "warning"),
-]
+# Fired on the event bus for every new DOCSIS log entry; described in the logbook.
+EVENT_DOCSIS: Final = f"{DOMAIN}_event"
 
-DEFAULT_PRIORITY = "notice"  # fallback when nothing matches
-
-# Custom event names for Logbook entries (used by logbook.py and coordinator)
-EVENT_GENERAL = f"{DOMAIN}_event"
-EVENT_ERROR   = f"{DOMAIN}_error"
-
+# How many recent events to expose as a sensor attribute.
+RECENT_EVENTS_ATTR_LIMIT: Final = 10

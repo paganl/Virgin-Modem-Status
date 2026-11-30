@@ -1,50 +1,39 @@
-"""Virgin Modem Status – Home Assistant custom integration."""
+"""The Virgin Modem Status integration."""
+
 from __future__ import annotations
-import logging
+
+from homeassistant.const import CONF_HOST, Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN, DEFAULT_HOST, DEFAULT_SCAN_INTERVAL
 from .api import VirginApi
-from .coordinator import VirginCoordinator
+from .coordinator import VirginConfigEntry, VirginCoordinator
 
-_LOGGER = logging.getLogger(__name__)
-PLATFORMS: list[str] = ["sensor", "binary_sensor"]
+PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]
 
-async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    return True
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    session = async_get_clientsession(hass)
-    host = entry.data.get("host", DEFAULT_HOST)
-    scan_interval = entry.options.get("scan_interval", DEFAULT_SCAN_INTERVAL) if entry.options else DEFAULT_SCAN_INTERVAL
-
-    api = VirginApi(host, session)
-    coordinator = VirginCoordinator(hass, api, scan_interval)
-
-    # First poll (important)
+async def async_setup_entry(hass: HomeAssistant, entry: VirginConfigEntry) -> bool:
+    """Set up Virgin Modem Status from a config entry."""
+    api = VirginApi(
+        entry.data[CONF_HOST],
+        async_get_clientsession(hass),
+        time_zone=dt_util.get_default_time_zone(),
+    )
+    coordinator = VirginCoordinator(hass, entry, api)
     await coordinator.async_config_entry_first_refresh()
 
-    # Store for platforms
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-
-    await hass.config_entries.async_forward_entry_setups(
-        entry, 
-        PLATFORMS
-    )
-
-    # Reload on options change
+    entry.runtime_data = coordinator
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+
+async def async_unload_entry(hass: HomeAssistant, entry: VirginConfigEntry) -> bool:
+    """Unload a config entry."""
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def _async_update_listener(hass: HomeAssistant, entry: VirginConfigEntry) -> None:
+    """Reload when options (scan interval) change."""
     await hass.config_entries.async_reload(entry.entry_id)
-
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unload_ok:
-        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
-    return unload_ok
-
-

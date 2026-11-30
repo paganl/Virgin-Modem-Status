@@ -1,18 +1,53 @@
 {
   "config": {
-    "error": {
-      "invalid_host": "Please enter a valid host.",
-      "cannot_connect": "Could not connect to the modem.",
-      "connection_timeout": "Timed out while contacting the modem.",
-      "unknown": "Unexpected error."
-    },
     "step": {
       "user": {
         "title": "Virgin Modem Status",
-        "description": "Enter the modem IP/host.",
+        "description": "Enter the address of your Virgin Media Hub. In modem mode this is usually 192.168.100.1.",
         "data": {
           "host": "Host"
+        },
+        "data_description": {
+          "host": "IP address or hostname of the hub's status page."
         }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the modem.",
+      "invalid_response": "The modem answered, but not with status data this integration understands.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This modem is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "scan_interval": "Polling interval"
+        },
+        "data_description": {
+          "scan_interval": "How often to read the modem's event log, in seconds."
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "docsis_problem": {
+        "name": "DOCSIS problem"
+      },
+      "reachable": {
+        "name": "Modem reachable"
+      }
+    },
+    "sensor": {
+      "last_event": {
+        "name": "Last DOCSIS event"
+      },
+      "last_event_time": {
+        "name": "Last DOCSIS event time"
       }
     }
   }

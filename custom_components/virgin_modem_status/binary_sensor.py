@@ -1,32 +1,70 @@
-"""Virgin Modem Status – Home Assistant custom integration."""
-from __future__ import annotations
-from homeassistant.components.binary_sensor import BinarySensorEntity, BinarySensorDeviceClass
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
+"""Binary sensors for Virgin Modem Status."""
 
-from .const import DOMAIN
-from .coordinator import VirginCoordinator
+from __future__ import annotations
+
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+)
+from homeassistant.const import EntityCategory
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from .coordinator import VirginConfigEntry, VirginCoordinator
 from .entity import VirginEntity
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback):
-    coord: VirginCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([VirginReachableBinary(coord, entry)], True)
+PARALLEL_UPDATES = 0
 
-class VirginReachableBinary(VirginEntity, BinarySensorEntity):
-    _attr_name = "Modem Reachable"
-    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
 
-    def __init__(self, coordinator: VirginCoordinator, entry: ConfigEntry) -> None:
-        super().__init__(coordinator, entry)
-        self._attr_unique_id = f"{entry.entry_id}_reachable"
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: VirginConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Set up binary sensors."""
+    coordinator = entry.runtime_data
+    async_add_entities(
+        [
+            VirginDocsisProblemBinarySensor(coordinator),
+            VirginReachableBinarySensor(coordinator),
+        ]
+    )
+
+
+class VirginDocsisProblemBinarySensor(VirginEntity, BinarySensorEntity):
+    """On when the latest DOCSIS event indicates degraded or lost service."""
+
+    _attr_translation_key = "docsis_problem"
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(self, coordinator: VirginCoordinator) -> None:
+        """Initialise the binary sensor."""
+        super().__init__(coordinator, "docsis_problem")
 
     @property
     def is_on(self) -> bool:
-        # If last update succeeded, modem was reachable.
-        return bool(self.coordinator.last_update_success)
+        """Return True if the latest event is a known fault."""
+        latest = self.coordinator.data.latest
+        return bool(latest and latest.is_problem)
+
+
+class VirginReachableBinarySensor(VirginEntity, BinarySensorEntity):
+    """On when the modem's status page answered the last poll."""
+
+    _attr_translation_key = "reachable"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: VirginCoordinator) -> None:
+        """Initialise the binary sensor."""
+        super().__init__(coordinator, "reachable")
 
     @property
     def available(self) -> bool:
-        # Entity itself is always present; connectivity is expressed via is_on
+        """Stay available so an unreachable modem shows as off, not unavailable."""
         return True
+
+    @property
+    def is_on(self) -> bool:
+        """Return True if the last poll succeeded."""
+        return self.coordinator.last_update_success

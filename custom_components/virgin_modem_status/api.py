@@ -1,209 +1,255 @@
-"""Virgin Modem Status – Home Assistant custom integration."""
-# custom_components/virgin_modem_status/api.py
-from __future__ import annotations
-from typing import Any, Dict, List
-import logging
-import json
-import re
-from aiohttp import ClientSession, ClientTimeout, ClientError
+"""Client for the Virgin Media Hub status endpoint.
 
-from .const import DEFAULT_HOST, ROUTER_STATUS_PATH
+This module has no Home Assistant imports so it can be tested on its own.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, tzinfo
+import json
+import logging
+import re
+from typing import Any
+
+from aiohttp import ClientError, ClientSession, ClientTimeout
+
+from .const import (
+    DOCSIS_LEVELS,
+    OID_EVENT_LEVEL,
+    OID_EVENT_TEXT,
+    OID_EVENT_TIME,
+    ROUTER_STATUS_PATH,
+    TROUBLE_KEYWORDS,
+)
 
 _LOGGER = logging.getLogger(__name__)
-_DEFAULT_TIMEOUT = 10  # seconds
 
-# OID column prefixes used by many DOCSIS firmwares
-OID_TIME = "1.3.6.1.2.1.69.1.5.8.1.2."   # docsDevEvTime
-OID_PRI  = "1.3.6.1.2.1.69.1.5.8.1.5."   # docsDevEvLevel / priority
-OID_MSG  = "1.3.6.1.2.1.69.1.5.8.1.7."   # docsDevEvText
+DEFAULT_TIMEOUT = 10  # seconds
+MAX_STATE_LENGTH = 255  # Home Assistant limit for an entity state
+
+_TIME_FORMATS = (
+    "%d/%m/%Y %H:%M:%S",  # Virgin Hub: 30/11/2026 10:35:5
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S",
+)
+# Everything from the first ";KEY=" onwards (CM-MAC, CMTS-MAC, CM-QOS, ...).
+_EVENT_SUFFIX = re.compile(r";\s*[A-Z][A-Z0-9-]*=.*$", re.DOTALL)
+
 
 class VirginApiError(Exception):
-    """Raised when the Virgin modem status fetch or parse fails."""
+    """The modem returned something we could not use."""
+
+
+class VirginApiConnectionError(VirginApiError):
+    """The modem could not be reached."""
+
+
+@dataclass(frozen=True)
+class DocsisEvent:
+    """One row of the modem's DOCSIS event log."""
+
+    index: int
+    time_text: str
+    time: datetime | None
+    level: int | None
+    message: str
+
+    @property
+    def priority(self) -> str | None:
+        """Return the DOCSIS level as a name, e.g. ``critical``."""
+        return DOCSIS_LEVELS.get(self.level) if self.level is not None else None
+
+    @property
+    def is_problem(self) -> bool:
+        """Return True if the event indicates degraded or lost service."""
+        text = self.message.lower().replace("-", " ")
+        return any(keyword in text for keyword in TROUBLE_KEYWORDS)
+
+    @property
+    def key(self) -> tuple[str, str]:
+        """Return a key that identifies this event across polls."""
+        return (self.time_text, self.message)
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON-serialisable representation."""
+        return {
+            "time": self.time.isoformat() if self.time else self.time_text,
+            "priority": self.priority,
+            "level": self.level,
+            "message": self.message,
+            "problem": self.is_problem,
+        }
 
 
 class VirginApi:
-    """
-    HTTP-backed API for Virgin modem status.
-    Tries JSON (including flat OID maps) first; falls back to HTML parsing (no extra deps).
-    """
+    """Read the DOCSIS event log from a Virgin Media Hub."""
 
-    def __init__(self, host: str, session: ClientSession, timeout: int = _DEFAULT_TIMEOUT) -> None:
-        self.host = host or DEFAULT_HOST
-        self._base = f"http://{self.host}"
+    def __init__(
+        self,
+        host: str,
+        session: ClientSession,
+        *,
+        time_zone: tzinfo | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> None:
+        """Initialise the client."""
+        self.host = host
+        self._url = f"http://{host}{ROUTER_STATUS_PATH}"
         self._session = session
+        self._time_zone = time_zone
         self._timeout = ClientTimeout(total=timeout)
 
-    async def fetch_snapshot(self) -> Dict[str, Any]:
-        """Fetch modem status and return a flat OID-like dict of the last ~20 events."""
-        url = f"{self._base}{ROUTER_STATUS_PATH}"
+    async def async_get_events(self) -> list[DocsisEvent]:
+        """Fetch the event log, oldest first."""
         try:
-            async with self._session.get(url, timeout=self._timeout) as resp:
+            async with self._session.get(self._url, timeout=self._timeout) as resp:
                 resp.raise_for_status()
                 raw = await resp.text()
-        except (ClientError, Exception) as exc:
-            raise VirginApiError(f"Router status fetch failed: {exc}") from exc
+        except (TimeoutError, ClientError) as err:
+            raise VirginApiConnectionError(
+                f"Error fetching {self._url}: {err!r}"
+            ) from err
 
-        # Prefer JSON path; cover both array/list layouts and flat OID->value dicts
-        events: List[Dict[str, Any]] = []
-        txt = (raw or "").lstrip()
-        if txt.startswith("{") or txt.startswith("["):
-            try:
-                data = json.loads(txt)
-                events = self._extract_events_from_json(data)
-                if events:
-                    _LOGGER.debug("VirginApi: parsed %d JSON events from %s", len(events), url)
-                    return self._events_to_flat_map(events)
-            except Exception as exc:
-                _LOGGER.debug("VirginApi: JSON parse failed (%s), will try HTML.", exc)
+        return parse_events(raw, self._time_zone)
 
-        # HTML fallback (only warn about login on the HTML path)
-        events = self._extract_events_from_html(raw)
-        _LOGGER.debug(
-            "VirginApi: parsed %d HTML events from %s (first bytes: %r)",
-            len(events), url, raw[:120] if raw else ""
+
+def parse_events(raw: str, time_zone: tzinfo | None = None) -> list[DocsisEvent]:
+    """Parse a status response (JSON OID map, JSON list, or HTML table)."""
+    text = (raw or "").lstrip()
+    if not text:
+        raise VirginApiError("Empty response from modem")
+
+    rows: list[tuple[int, str, str, str]] = []
+    if text[0] in "{[":
+        try:
+            data = json.loads(text)
+        except ValueError as err:
+            raise VirginApiError(f"Invalid JSON from modem: {err}") from err
+        rows = _rows_from_json(data)
+    else:
+        rows = _rows_from_html(text)
+
+    events = [
+        DocsisEvent(
+            index=idx,
+            time_text=time_text,
+            time=_parse_time(time_text, time_zone),
+            level=_parse_level(level),
+            message=_clean_message(message),
         )
-        if not events:
-            _LOGGER.warning("VirginApi: no events parsed from %s", url)
-            return {}
+        for idx, time_text, level, message in rows
+        if time_text or message
+    ]
+    _LOGGER.debug("Parsed %d DOCSIS events", len(events))
+    return events
 
-        return self._events_to_flat_map(events)
 
-    # ---------- helpers ----------
-
-    def _events_to_flat_map(self, events: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Convert normalised event rows to the flat OID-like structure the coordinator expects."""
-        flat: Dict[str, Any] = {}
-        # keep the last 20 (or fewer) rows
-        tail = events[-20:]
-        for i, ev in enumerate(tail, start=1):
-            t = (ev.get("time") or "").strip()
-            m = (ev.get("message") or "").strip()
-            p = (ev.get("priority") or "").strip()
-            flat[f"{OID_TIME}{i}"] = t
-            flat[f"{OID_MSG}{i}"]  = m
-            if p:
-                flat[f"{OID_PRI}{i}"] = p
-        return flat
-
-    def _extract_events_from_json(self, data: Any) -> List[Dict[str, Any]]:
-        """
-        Handle common JSON layouts:
-        - flat dict of OIDs (your modem does this)
-        - array/list of event dicts
-        - nested under keys like 'events', 'docsisLog', etc.
-        """
-        # 1) Flat OID map?
-        if isinstance(data, dict):
-            evs = self._extract_events_from_oid_dict(data)
-            if evs:
-                return evs
-
-        # 2) Direct list of dicts
-        if isinstance(data, list):
-            return [self._norm_ev(x) for x in data if isinstance(x, dict)]
-
-        # 3) Nested objects
-        if isinstance(data, dict):
-            for key in ("events", "EventLog", "docsis_events", "docsisLog", "log"):
-                val = data.get(key)
-                if isinstance(val, list):
-                    return [self._norm_ev(x) for x in val if isinstance(x, dict)]
-            for parent in ("data", "status", "result"):
-                sub = data.get(parent)
-                if isinstance(sub, (dict, list)):
-                    evs = self._extract_events_from_json(sub)
-                    if evs:
-                        return evs
+def _rows_from_json(data: Any) -> list[tuple[int, str, str, str]]:
+    if isinstance(data, dict):
+        rows = _rows_from_oid_map(data)
+        if rows:
+            return rows
+        for key in ("events", "EventLog", "docsis_events", "docsisLog", "log"):
+            if isinstance(data.get(key), list):
+                return _rows_from_list(data[key])
+        for key in ("data", "status", "result"):
+            if isinstance(data.get(key), (dict, list)):
+                return _rows_from_json(data[key])
         return []
+    if isinstance(data, list):
+        return _rows_from_list(data)
+    return []
 
-    def _extract_events_from_oid_dict(self, data: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """
-        Build event rows from a flat OID map, e.g.:
-          1.3.6.1.2.1.69.1.5.8.1.2.<i> -> time
-          1.3.6.1.2.1.69.1.5.8.1.7.<i> -> message
-          1.3.6.1.2.1.69.1.5.8.1.5.<i> -> priority (optional)
-        """
-        idxs: set[int] = set()
-        for k in data.keys():
-            if k.startswith(OID_TIME) or k.startswith(OID_MSG) or k.startswith(OID_PRI):
-                try:
-                    idxs.add(int(k.split(".")[-1]))
-                except Exception:
-                    pass
 
-        events: List[Dict[str, Any]] = []
-        for i in sorted(idxs):
-            t = str(data.get(f"{OID_TIME}{i}", "")).strip()
-            m = str(data.get(f"{OID_MSG}{i}", "")).strip()
-            p = str(data.get(f"{OID_PRI}{i}", "")).strip()
-            if not (t or m):
-                continue
-            events.append({"time": t, "message": m, "priority": p})
-        return events
-
-    def _extract_events_from_html(self, html: str) -> List[Dict[str, Any]]:
-        """
-        Heuristic HTML parser:
-        - Look for <tr> with 2–5 <td> cells.
-        - Assume first cell = time, last cell = message, middle = priority where present.
-        """
-        if not html:
-            return []
-
-        # Normalise whitespace to make regex saner
-        text = re.sub(r"\s+", " ", html)
-
-        # Bail-out if it looks like a login page
-        if re.search(r"(login|sign in)", text, re.I) and "password" in text.lower():
-            _LOGGER.warning("VirginApi: page looks like a login form; cannot parse logs.")
-            return []
-
-        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", text, flags=re.I)
-        events: List[Dict[str, Any]] = []
-
-        # Time detector (several common formats)
-        time_pat = re.compile(
-            r"(?:(\d{4}-\d{2}-\d{2})|(\d{1,2}/\d{1,2}/\d{2,4}))\s+(\d{1,2}:\d{2}:\d{2})"
+def _rows_from_oid_map(data: dict[str, Any]) -> list[tuple[int, str, str, str]]:
+    indexes: set[int] = set()
+    for key in data:
+        for prefix in (OID_EVENT_TIME, OID_EVENT_TEXT):
+            if key.startswith(prefix) and key[len(prefix) :].isdigit():
+                indexes.add(int(key[len(prefix) :]))
+    return [
+        (
+            i,
+            str(data.get(f"{OID_EVENT_TIME}{i}", "")).strip(),
+            str(data.get(f"{OID_EVENT_LEVEL}{i}", "")).strip(),
+            str(data.get(f"{OID_EVENT_TEXT}{i}", "")).strip(),
         )
+        for i in sorted(indexes)
+    ]
 
-        def strip_tags(s: str) -> str:
-            return re.sub(r"<[^>]+>", "", s).strip()
 
-        for row in rows:
-            cells = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, flags=re.I)
-            if len(cells) < 2:
-                continue
+def _rows_from_list(items: list[Any]) -> list[tuple[int, str, str, str]]:
+    def first(item: dict[str, Any], *keys: str) -> str:
+        for key in keys:
+            if item.get(key) not in (None, ""):
+                return str(item[key]).strip()
+        return ""
 
-            raw_first = strip_tags(cells[0])
-            raw_last  = strip_tags(cells[-1])
-            raw_mid   = strip_tags(cells[1]) if len(cells) >= 3 else ""
+    return [
+        (
+            i,
+            first(item, "time", "timestamp", "date", "datetime"),
+            first(item, "level", "priority", "pri", "severity"),
+            first(item, "message", "text", "event"),
+        )
+        for i, item in enumerate(items, start=1)
+        if isinstance(item, dict)
+    ]
 
-            # Some firmwares put time in 2nd cell
-            if not time_pat.search(raw_first) and time_pat.search(raw_mid):
-                raw_first, raw_mid = raw_mid, raw_first
 
-            # Must have a time-ish first cell
-            if not time_pat.search(raw_first):
-                continue
+_TIME_LIKE = re.compile(
+    r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})[ T]\d{1,2}:\d{2}:\d{1,2}"
+)
 
-            ev = {
-                "time": raw_first,
-                "priority": raw_mid.lower(),
-                "message": raw_last,
-            }
 
-            # Ignore headers / empties
-            if not ev["message"] or ev["message"].lower() in ("message", "event", "description"):
-                continue
+def _rows_from_html(html: str) -> list[tuple[int, str, str, str]]:
+    """Best-effort parse of an HTML event table (time, [priority], message)."""
+    text = re.sub(r"\s+", " ", html)
+    if "password" in text.lower() and re.search(r"log ?in|sign in", text, re.I):
+        raise VirginApiError("Modem returned a login page instead of status data")
 
-            events.append(ev)
+    def strip_tags(value: str) -> str:
+        return re.sub(r"<[^>]+>", "", value).strip()
 
-        return events
+    rows: list[tuple[int, str, str, str]] = []
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", text, flags=re.I):
+        cells = [
+            strip_tags(c)
+            for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, flags=re.I)
+        ]
+        if len(cells) < 2:
+            continue
+        first, middle, last = cells[0], cells[1] if len(cells) > 2 else "", cells[-1]
+        if not _TIME_LIKE.search(first) and _TIME_LIKE.search(middle):
+            first, middle = middle, first
+        if not _TIME_LIKE.search(first) or not last:
+            continue
+        rows.append((len(rows) + 1, first, middle, last))
+    return rows
 
-    @staticmethod
-    def _norm_ev(x: Dict[str, Any]) -> Dict[str, Any]:
-        return {
-            "time": x.get("time") or x.get("timestamp") or x.get("date") or x.get("datetime") or "",
-            "message": x.get("message") or x.get("text") or x.get("event") or "",
-            "priority": x.get("priority") or x.get("pri") or x.get("severity") or "",
-        }
+
+def _parse_time(value: str, time_zone: tzinfo | None) -> datetime | None:
+    for fmt in _TIME_FORMATS:
+        try:
+            parsed = datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        return parsed.replace(tzinfo=time_zone) if time_zone else parsed
+    return None
+
+
+def _parse_level(value: str) -> int | None:
+    value = value.strip().lower()
+    if value.isdigit():
+        return int(value)
+    for level, name in DOCSIS_LEVELS.items():
+        if value and name.startswith(value):
+            return level
+    return None
+
+
+def _clean_message(message: str) -> str:
+    """Drop the trailing MAC/QoS details and keep the message within state limits."""
+    cleaned = _EVENT_SUFFIX.sub("", message).strip() or message.strip()
+    return cleaned[:MAX_STATE_LENGTH]
